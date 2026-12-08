@@ -1,0 +1,39 @@
+{
+  "name": "deploy-1panel",
+  "type": "module",
+  "version": "1.0.0",
+  "description": "Deploy static sites to 1Panel (v2) through its API with atomic releases and rollback; GitHub/Gitea Action and CLI",
+  "author": "aibayanyu20",
+  "license": "MIT",
+  "homepage": "https://github.com/aibayanyu20/deploy-1panel#readme",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aibayanyu20/deploy-1panel.git"
+  },
+  "bugs": "https://github.com/aibayanyu20/deploy-1panel/issues",
+  "keywords": [
+    "1panel",
+    "deploy",
+    "static-site",
+    "github-action",
+    "gitea-actions",
+    "openresty"
+  ],
+  "exports": {
+    ".": "./src/core.mjs"
+  },
+  "bin": {
+    "deploy-1panel": "src/cli.mjs"
+  },
+  "files": [
+    "src/cli.mjs",
+    "src/core.mjs",
+    "src/env.mjs"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

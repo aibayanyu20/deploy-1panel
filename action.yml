@@ -1,0 +1,50 @@
+name: Deploy static site to 1Panel
+description: Upload a static build to a 1Panel (v2) website through the panel API as a new release, switch to it atomically, roll back or list releases.
+author: aibayanyu20
+
+branding:
+  icon: upload-cloud
+  color: blue
+
+# Every input except command, dir and keep falls back to the environment
+# variable in brackets when left empty, so a job can set them once in `env:`.
+inputs:
+  command:
+    description: deploy, rollback or list
+    default: deploy
+  base-url:
+    description: Panel address, e.g. https://panel.example.com:12345 (with or without /api/v2). Keep it in a secret. [ONEPANEL_BASE_URL]
+  api-key:
+    description: 1Panel API key (Panel settings → API). Always pass a secret. [ONEPANEL_API_KEY]
+  key-id:
+    description: Optional id of the API key, sent as 1Panel-Key-ID. [ONEPANEL_KEY_ID]
+  site:
+    description: Primary domain or alias of the static website in 1Panel. [ONEPANEL_SITE]
+  signature:
+    description: md5 (every v2 panel, default) or hmac-sha256 (1Panel >= v2.5.1). [ONEPANEL_SIGNATURE]
+  verify-url:
+    description: Public site URL; after switching, <verify-url>/~deploy.json must report the new release. [ONEPANEL_VERIFY_URL]
+  dir:
+    description: Build output to deploy; must contain index.html.
+    default: dist
+  keep:
+    description: Releases to keep on the server after a deploy (at least 2).
+    default: '5'
+  to:
+    description: Release to roll back to (default the one before the live release).
+  sha:
+    description: Commit being deployed, recorded in ~deploy.json and used in the release name. Under workflow_run pass github.event.workflow_run.head_sha. [DEPLOY_SHA, GITHUB_SHA]
+  target:
+    description: Label of this server in the job summary, e.g. the environment name. [DEPLOY_TARGET]
+
+outputs:
+  release:
+    description: The release now served (for list, the live release).
+  previous-release:
+    description: The release served before this deploy or rollback (empty if the site served no release).
+  releases:
+    description: list only, JSON array of the releases on the server, oldest first.
+
+runs:
+  using: node24
+  main: src/action.mjs

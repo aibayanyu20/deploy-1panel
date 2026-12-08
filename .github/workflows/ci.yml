@@ -1,0 +1,111 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    # ubuntu packs with GNU tar, macOS with bsdtar; both must store root as owner.
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        node: [20, 24]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: ${{ matrix.node }}
+      - run: npm test
+
+  # Run this repository as an action (uses: ./) against the mock panel:
+  # deploy twice, list, roll back, and check the outputs.
+  action:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+
+      - name: Start mock 1Panel
+        run: |
+          node test/serve-mock.mjs "$RUNNER_TEMP/mock.env" > "$RUNNER_TEMP/mock.log" 2>&1 &
+          for _ in $(seq 50); do [ -s "$RUNNER_TEMP/mock.env" ] && break; sleep 0.2; done
+          cat "$RUNNER_TEMP/mock.env" >> "$GITHUB_ENV"
+
+      - name: Build a fixture site
+        run: |
+          mkdir -p site/assets
+          echo '<h1>self-test</h1>' > site/index.html
+          echo 'console.log(1)' > site/assets/app.js
+
+      - id: first
+        uses: ./
+        with:
+          base-url: ${{ env.MOCK_BASE_URL }}
+          api-key: ${{ env.MOCK_API_KEY }}
+          site: ${{ env.MOCK_SITE }}
+          signature: hmac-sha256
+          verify-url: ${{ env.MOCK_SITE_URL }}
+          dir: site
+          sha: 1111111111
+          target: self-test
+
+      # Release names start with the time in seconds.
+      - run: sleep 1
+
+      - id: second
+        uses: ./
+        env:
+          ONEPANEL_BASE_URL: ${{ env.MOCK_BASE_URL }}
+          ONEPANEL_API_KEY: ${{ env.MOCK_API_KEY }}
+          ONEPANEL_SITE: ${{ env.MOCK_SITE }}
+        with:
+          dir: site
+          sha: 2222222222
+
+      - id: list
+        uses: ./
+        with:
+          command: list
+          base-url: ${{ env.MOCK_BASE_URL }}
+          api-key: ${{ env.MOCK_API_KEY }}
+          site: ${{ env.MOCK_SITE }}
+
+      - id: rollback
+        uses: ./
+        with:
+          command: rollback
+          base-url: ${{ env.MOCK_BASE_URL }}
+          api-key: ${{ env.MOCK_API_KEY }}
+          site: ${{ env.MOCK_SITE }}
+          verify-url: ${{ env.MOCK_SITE_URL }}
+
+      - name: Check outputs
+        env:
+          FIRST: ${{ steps.first.outputs.release }}
+          SECOND: ${{ steps.second.outputs.release }}
+          SECOND_PREVIOUS: ${{ steps.second.outputs.previous-release }}
+          LIVE: ${{ steps.list.outputs.release }}
+          RELEASES: ${{ steps.list.outputs.releases }}
+          ROLLED_BACK: ${{ steps.rollback.outputs.release }}
+        run: |
+          set -x
+          [[ "$FIRST" == *-1111111 ]]
+          [[ "$SECOND" == *-2222222 ]]
+          [ "$SECOND_PREVIOUS" = "$FIRST" ]
+          [ "$LIVE" = "$SECOND" ]
+          [ "$RELEASES" = "[\"$FIRST\",\"$SECOND\"]" ]
+          [ "$ROLLED_BACK" = "$FIRST" ]
+          curl -fsS "$MOCK_SITE_URL/~deploy.json" | grep -q "\"release\": \"$FIRST\""
+
+      - if: always()
+        run: cat "$RUNNER_TEMP/mock.log"
