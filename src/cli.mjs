@@ -23,6 +23,7 @@ Options:                                   environment variable
                       API key (env only)     ONEPANEL_API_KEY
   --key-id <id>       API key id             ONEPANEL_KEY_ID
   --site <domain>     website domain/alias   ONEPANEL_SITE
+  --subpath <name>    sub-site at /<name>/   ONEPANEL_SUBPATH
   --signature <alg>   md5 | hmac-sha256      ONEPANEL_SIGNATURE
   --verify-url <url>  public URL to check    ONEPANEL_VERIFY_URL
   --sha <commit>      deployed commit        DEPLOY_SHA, GITHUB_SHA, else git HEAD
@@ -41,6 +42,7 @@ async function main() {
       'base-url': { type: 'string' },
       'key-id': { type: 'string' },
       'site': { type: 'string' },
+      'subpath': { type: 'string' },
       'signature': { type: 'string' },
       'verify-url': { type: 'string' },
       'sha': { type: 'string' },
@@ -71,6 +73,7 @@ async function main() {
       baseUrl: values['base-url'],
       keyId: values['key-id'],
       site: values.site,
+      subpath: values.subpath,
       signature: values.signature,
       verifyUrl: values['verify-url'],
       sha: values.sha,
@@ -90,7 +93,7 @@ async function main() {
       console.log(JSON.stringify(result, null, 2))
       return
     }
-    console.log(`run directory: ${result.siteDir}`)
+    console.log(`run directory: ${result.siteDir}${result.subpath ? `, sub-site /${result.subpath}/` : ''}`)
     for (const r of result.releases)
       console.log(`${r === result.live ? '*' : ' '} ${r}`)
     if (!result.releases.length)

@@ -19,14 +19,75 @@ half-uploaded site. Rolling back means switching to an older release.
 2. Upload it with `/files/chunkupload` in 5 MiB chunks.
 3. `/files/decompress` it into `<sitePath>/index/releases/<UTC time>-<sha7>`. Extraction is asynchronous, and the
    panel copies entries in name order, so the run polls `/files/check` until `~deploy.json` (`~` sorts last) exists.
-4. Switch with `/websites/dir/update`. This rewrites `root` in the site's nginx config and reloads OpenResty.
+   Names that sort even later (non-ASCII ones) are waited for as well.
+4. Delete the archive, then switch with `/websites/dir/update`. This rewrites `root` in the site's nginx config and
+   reloads OpenResty.
 5. Optionally fetch `<verify-url>/~deploy.json` until it reports the new release.
-6. Delete the archive and all but the newest `keep` releases.
+6. Delete all but the newest `keep` releases.
 
 The quirks seen on real panels are handled, and each is reproduced by the mock in `test/`:
 - Every chunk but the last is answered with HTTP 200 and an empty body.
 - If the response to the last chunk is lost, the panel has already merged the file and dropped the chunks, so a retry
   fails. The upload then checks whether the merged file exists before failing.
+
+## Several sites under one website (`subpath`)
+
+A documentation host often serves one site per product: `docs.example.com/table/`, `docs.example.com/gantt/`. With
+`subpath`, each of them is deployed, rolled back and pruned on its own, and a deploy of one leaves the others as they
+are.
+
+```
+<sitePath>/index/                 ← nginx root, never changed by a subpath deploy
+  table  -> .releases/table/20261208113000-5d6e7f8      (relative symlink, replaced on deploy)
+  gantt  -> .releases/gantt/20261208101500-1a2b3c4
+  .releases/
+    table/20261208101500-1a2b3c4/
+    table/20261208113000-5d6e7f8/
+    gantt/20261208101500-1a2b3c4/
+```
+
+```sh
+npx deploy-1panel deploy --subpath table --dir dist     # build with base /table/
+npx deploy-1panel list --subpath table
+npx deploy-1panel rollback --subpath table
+```
+
+Steps 1–3 are the same, with `<run dir>/.releases/<subpath>/<release>` as the target. The switch is different: the
+website's run directory and nginx config stay as they are, and `<run dir>/<subpath>` is replaced instead.
+
+- The link is **relative**. OpenResty runs in a container that mounts the websites directory at `/www`, so an absolute
+  target would not exist there. The link travels in a small archive: it is extracted into a staging directory
+  (`<run dir>/.releases/.switch-*`) and then moved onto `<run dir>/<subpath>` with `/files/move`, for which the panel
+  runs `mv -f`. Staging and link are on one filesystem, so that is a single `rename(2)`: a visitor gets either the old
+  release or the new one.
+- The archive also holds an empty `.releases/<subpath>/<release>/`, so the link resolves inside the staging directory:
+  the panel refuses to move a path that does not exist, and it follows links to find out.
+- After the move, the run reads `<subpath>/~deploy.json` through the link and fails unless it names the new release
+  of this sub-site.
+- `verify-url` is the address of the website; `/<subpath>/~deploy.json` is appended (a URL that already ends with
+  `/<subpath>` is accepted too).
+- Sub-sites may deploy at the same time. Since v2.3 the panel locks the paths of a running move, so two switches in
+  one website take turns: the one that is turned away ("Task is running") waits and asks again, for up to a minute.
+- A website is deployed either as a whole or in sub-sites, never both: a subpath deploy refuses a website whose run
+  directory points at a whole-site release, a whole-site deploy refuses a website that has `.releases`, and a real
+  directory named like the subpath is never overwritten.
+- If the switch or the public check fails, the new release stays on the server (deploy again, or `rollback --to`);
+  when it is the public check that failed, the sub-site already serves the new release.
+
+Two things to set up once in 1Panel, in the website's nginx config:
+
+```nginx
+# old releases stay on disk for rollbacks; do not serve them directly
+# (keep /.well-known/ reachable if the certificate is renewed over HTTP)
+location ~ /\.(?!well-known/) { return 404; }
+
+# each sub-site is a single-page app: fall back to its own index.html
+location ~ ^/(?<sub>[\w-]+)/ { try_files $uri $uri/ /$sub/index.html =404; }
+```
+
+Checked against the panel's source (v2.0 – v2.5): extraction recreates symlinks as links, and the `mv -f` it runs
+replaces a link to a directory (GNU coreutils and BusyBox). The run stops with a clear error if a panel behaves
+differently, and the live release stays as it was. Still, try it on a test website of your panel first.
 
 ## Requirements
 
@@ -58,8 +119,9 @@ Every input except `command`, `dir` and `keep` falls back to the environment var
 | `api-key` | | 1Panel API key, always from a secret | `ONEPANEL_API_KEY` |
 | `key-id` | | Id of the API key, sent as `1Panel-Key-ID` | `ONEPANEL_KEY_ID` |
 | `site` | | Primary domain or alias of the static website | `ONEPANEL_SITE` |
+| `subpath` | | Deploy the sub-site served at `/<subpath>/`, see [above](#several-sites-under-one-website-subpath) | `ONEPANEL_SUBPATH` |
 | `signature` | `md5` | `md5` or `hmac-sha256` (1Panel ≥ v2.5.1) | `ONEPANEL_SIGNATURE` |
-| `verify-url` | | Public site URL; `<verify-url>/~deploy.json` must report the new release | `ONEPANEL_VERIFY_URL` |
+| `verify-url` | | Public site URL; `<verify-url>/~deploy.json` (with `subpath`: `<verify-url>/<subpath>/~deploy.json`) must report the new release | `ONEPANEL_VERIFY_URL` |
 | `dir` | `dist` | Build output, must contain `index.html` | |
 | `keep` | `5` | Releases kept after a deploy (≥ 2) | |
 | `to` | | `rollback`: release to serve (default: the one before the live one) | |
@@ -205,7 +267,7 @@ npx deploy-1panel rollback             # the release before the live one
 npx deploy-1panel rollback --to 20261208101500-1a2b3c4
 ```
 
-Every setting has a flag (`--base-url`, `--key-id`, `--site`, `--signature`, `--verify-url`, `--sha`, `--target`); run
+Every setting has a flag (`--base-url`, `--key-id`, `--site`, `--subpath`, `--signature`, `--verify-url`, `--sha`, `--target`); run
 `npx deploy-1panel --help` for the list. `--json` prints the result as JSON. Without `--sha`, `DEPLOY_SHA` or
 `GITHUB_SHA`, the release is named after `git rev-parse HEAD`. When `GITHUB_STEP_SUMMARY` is set (GitHub and Gitea
 both set it), each run adds one line to the job summary.

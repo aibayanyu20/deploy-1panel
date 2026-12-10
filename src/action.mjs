@@ -36,6 +36,7 @@ async function run(env) {
       apiKey: input(env, 'api-key'),
       keyId: input(env, 'key-id'),
       site: input(env, 'site'),
+      subpath: input(env, 'subpath'),
       signature: input(env, 'signature'),
       verifyUrl: input(env, 'verify-url'),
       sha: input(env, 'sha'),
@@ -54,7 +55,7 @@ async function run(env) {
 
   if (command === 'list') {
     const result = await list(options)
-    console.log(`run directory: ${result.siteDir}`)
+    console.log(`run directory: ${result.siteDir}${result.subpath ? `, sub-site /${result.subpath}/` : ''}`)
     for (const r of result.releases)
       console.log(`${r === result.live ? '*' : ' '} ${r}`)
     setOutput(env, 'release', result.live)

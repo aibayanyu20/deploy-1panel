@@ -20,10 +20,12 @@ inputs:
     description: Optional id of the API key, sent as 1Panel-Key-ID. [ONEPANEL_KEY_ID]
   site:
     description: Primary domain or alias of the static website in 1Panel. [ONEPANEL_SITE]
+  subpath:
+    description: Deploy a sub-site served at /<subpath>/ of the website (e.g. table for docs.example.com/table/); its other sub-sites are left alone. [ONEPANEL_SUBPATH]
   signature:
     description: md5 (every v2 panel, default) or hmac-sha256 (1Panel >= v2.5.1). [ONEPANEL_SIGNATURE]
   verify-url:
-    description: Public site URL; after switching, <verify-url>/~deploy.json must report the new release. [ONEPANEL_VERIFY_URL]
+    description: Public site URL; after switching, <verify-url>/~deploy.json (with subpath, <verify-url>/<subpath>/~deploy.json) must report the new release. [ONEPANEL_VERIFY_URL]
   dir:
     description: Build output to deploy; must contain index.html.
     default: dist

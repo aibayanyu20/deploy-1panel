@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { randomBytes } from 'node:crypto'
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { after, afterEach, before, describe, it } from 'node:test'
@@ -25,6 +25,7 @@ let mock
 afterEach(async () => {
   await mock?.close()
   mock = undefined
+  logs.length = 0
 })
 
 const logs = []
@@ -176,6 +177,28 @@ describe('deploy', () => {
   })
 })
 
+describe('cleanup', () => {
+  it('removes the uploaded archive when extraction does not finish', async () => {
+    mock = await startMock1Panel({ copyDelayMs: 300 })
+    await assert.rejects(deploy(options({ now: at(0), extractTimeoutMs: 50 })), /Timed out waiting/)
+    assert.deepEqual(readdirSync(mock.local(`/opt/1panel/www/sites/${mock.site}/.deploy`)), [])
+  })
+})
+
+describe('extraction order', () => {
+  it('waits for top-level names that the panel copies after the marker', async () => {
+    mock = await startMock1Panel({ copyDelayMs: 40 })
+    const site = join(fixtures, 'late')
+    mkdirSync(site, { recursive: true })
+    writeFileSync(join(site, 'index.html'), '<h1>late</h1>\n')
+    writeFileSync(join(site, '文档.html'), 'x\n')
+    const result = await deploy(options({ dir: site, now: at(0) }))
+    // Copied after ~deploy.json; the deploy must not have switched before it was there.
+    assert.ok(existsSync(join(mock.releasePath(result.release), '文档.html')))
+    assert.ok(logs.some(line => line.includes('sorts after ~deploy.json')))
+  })
+})
+
 describe('rollback', () => {
   it('goes back one release, or to a named one, and verifies', async () => {
     mock = await startMock1Panel()
@@ -201,5 +224,229 @@ describe('rollback', () => {
     const { release } = await deploy(options({ now: at(0) }))
     await assert.rejects(rollback(options()), new RegExp(`No release before ${release}`))
     await assert.rejects(rollback(options({ to: '20200101000000-nope' })), /not found; available: /)
+  })
+})
+
+describe('subpath', () => {
+  const fetchJson = async url => (await fetch(url)).json()
+
+  it('deploys sub-sites of one website independently behind relative symlinks', async () => {
+    mock = await startMock1Panel()
+    const table = await deploy(options({ subpath: 'table', now: at(0), verifyUrl: mock.siteUrl }))
+    const gantt = await deploy(options({ subpath: 'gantt', now: at(1), sha: 'bbbbbbb', verifyUrl: mock.siteUrl }))
+
+    assert.equal(table.release, '20261208100000-aaaaaaa')
+    assert.equal(table.previous, null)
+    // The website's run directory and nginx config are never touched.
+    assert.equal(mock.state.website.siteDir, '/')
+    assert.equal(mock.state.reloads, 0)
+    assert.deepEqual(mock.state.taskErrors, [])
+    assert.deepEqual(mock.state.ownershipErrors, [])
+
+    // Relative, so it resolves inside the OpenResty container too.
+    assert.ok(lstatSync(mock.subLinkPath('table')).isSymbolicLink())
+    assert.equal(readlinkSync(mock.subLinkPath('table')), `.releases/table/${table.release}`)
+    assert.equal(readFileSync(join(mock.subLinkPath('table'), 'index.html'), 'utf8'), '<h1>hello</h1>\n')
+    assert.equal((await fetchJson(`${mock.siteUrl}/table/${MARKER}`)).release, table.release)
+    assert.equal((await fetchJson(`${mock.siteUrl}/gantt/${MARKER}`)).release, gantt.release)
+    // The default page of the website is still there.
+    assert.equal(await (await fetch(`${mock.siteUrl}/`)).text(), '<h1>default</h1>\n')
+
+    // Nothing is left behind in the upload directory.
+    assert.deepEqual(readdirSync(mock.local(`/opt/1panel/www/sites/${mock.site}/.deploy`)), [])
+  })
+
+  it('replaces the live symlink in one move and leaves the other sub-site alone', async () => {
+    mock = await startMock1Panel()
+    const first = await deploy(options({ subpath: 'table', now: at(0) }))
+    const gantt = await deploy(options({ subpath: 'gantt', now: at(1), sha: 'bbbbbbb' }))
+    const second = await deploy(options({ subpath: 'table', now: at(2), sha: 'ccccccc', verifyUrl: mock.siteUrl }))
+
+    assert.equal(second.previous, first.release)
+    assert.equal(readlinkSync(mock.subLinkPath('table')), `.releases/table/${second.release}`)
+    assert.equal(readlinkSync(mock.subLinkPath('gantt')), `.releases/gantt/${gantt.release}`)
+    // The new link landed on the old one, not inside the directory it pointed to.
+    assert.ok(!existsSync(join(mock.subReleasePath('table', first.release), 'table')))
+    assert.equal(mock.state.moves.length, 3)
+    assert.deepEqual(mock.state.taskErrors, [])
+
+    assert.deepEqual(await list(options({ subpath: 'table' })), {
+      siteDir: '/',
+      subpath: 'table',
+      live: second.release,
+      releases: [first.release, second.release],
+    })
+    assert.deepEqual((await list(options({ subpath: 'gantt' }))).releases, [gantt.release])
+  })
+
+  it('rolls a sub-site back and prunes only its own releases', async () => {
+    mock = await startMock1Panel()
+    const gantt = await deploy(options({ subpath: 'gantt', now: at(0), sha: 'bbbbbbb' }))
+    const a = await deploy(options({ subpath: 'table', now: at(1), keep: 2 }))
+    const b = await deploy(options({ subpath: 'table', now: at(2), keep: 2, sha: 'ccccccc' }))
+    const c = await deploy(options({ subpath: 'table', now: at(3), keep: 2, sha: 'ddddddd' }))
+    assert.deepEqual(c.removed, [a.release])
+    assert.ok(!existsSync(mock.subReleasePath('table', a.release)))
+    assert.ok(existsSync(mock.subReleasePath('gantt', gantt.release)))
+
+    const back = await rollback(options({ subpath: 'table', verifyUrl: mock.siteUrl }))
+    assert.deepEqual(back, { release: b.release, previous: c.release, changed: true })
+    assert.equal(readlinkSync(mock.subLinkPath('table')), `.releases/table/${b.release}`)
+    assert.equal((await rollback(options({ subpath: 'table', to: b.release }))).changed, false)
+    await assert.rejects(rollback(options({ subpath: 'gantt' })), /No release before/)
+  })
+
+  it('refuses a real directory in the way, a whole-site run directory and bad names', async () => {
+    mock = await startMock1Panel()
+    mkdirSync(mock.subLinkPath('table'))
+    await assert.rejects(deploy(options({ subpath: 'table', now: at(0) })), /exists and is not a symlink/)
+    assert.ok(lstatSync(mock.subLinkPath('table')).isDirectory())
+
+    await deploy(options({ now: at(1) }))
+    await assert.rejects(deploy(options({ subpath: 'gantt', now: at(2) })), /Sub-sites need a fixed run directory/)
+
+    for (const subpath of ['a/b', '../x', '.hidden', 'releases'])
+      assert.throws(() => normalizeOptions({ baseUrl: 'u', apiKey: 'k', site: 's', subpath }), /subpath must be/)
+    assert.equal(normalizeOptions({ baseUrl: 'u', apiKey: 'k', site: 's', subpath: '/table/' }).subpath, 'table')
+  })
+
+  it('keeps sub-sites apart when they deploy at the same moment from one commit', async () => {
+    // Same second, same commit: the same release name for both. The panel also
+    // locks the run directory during a move, so one of them has to wait.
+    mock = await startMock1Panel({ faults: { moveDelayMs: 300 } })
+    const other = join(fixtures, 'other')
+    mkdirSync(other, { recursive: true })
+    writeFileSync(join(other, 'index.html'), '<h1>gantt</h1>\n')
+    const busy = { busyDelayMs: 20 }
+    const [table, gantt] = await Promise.all([
+      deploy(options({ subpath: 'table', now: at(0), verifyUrl: mock.siteUrl, ...busy })),
+      deploy(options({ subpath: 'gantt', now: at(0), dir: other, verifyUrl: mock.siteUrl, ...busy })),
+    ])
+    assert.equal(table.release, gantt.release)
+    assert.equal(readFileSync(join(mock.subLinkPath('table'), 'index.html'), 'utf8'), '<h1>hello</h1>\n')
+    assert.equal(readFileSync(join(mock.subLinkPath('gantt'), 'index.html'), 'utf8'), '<h1>gantt</h1>\n')
+    assert.equal(JSON.parse(readFileSync(join(mock.subLinkPath('gantt'), MARKER), 'utf8')).subpath, 'gantt')
+    assert.deepEqual(mock.state.taskErrors, [])
+    // Staging directories are gone.
+    assert.deepEqual(readdirSync(mock.local(`/opt/1panel/www/sites/${mock.site}/index/.releases`)).sort(), ['gantt', 'table'])
+  })
+
+  it('waits while the panel is busy, whatever language it answers in', async () => {
+    mock = await startMock1Panel({ faults: { moveBusyTimes: 3, busyMessage: '服务错误: 任务运行中' } })
+    const result = await deploy(options({ subpath: 'table', now: at(0), busyDelayMs: 5 }))
+    assert.equal(mock.state.busyAnswers, 3)
+    assert.equal(readlinkSync(mock.subLinkPath('table')), `.releases/table/${result.release}`)
+    assert.ok(logs.some(line => line.includes('the panel is busy moving files')))
+  })
+
+  it('gives up when the panel stays busy, and leaves the live release alone', async () => {
+    mock = await startMock1Panel()
+    const first = await deploy(options({ subpath: 'table', now: at(0) }))
+    mock.state.faults.moveBusyTimes = Infinity
+    await assert.rejects(
+      deploy(options({ subpath: 'table', now: at(1), sha: 'bbbbbbb', busyTimeoutMs: 60, busyDelayMs: 10 })),
+      /Task is running \(kept asking for 0s; another file task/,
+    )
+    assert.ok(mock.state.busyAnswers > 1)
+    assert.equal(readlinkSync(mock.subLinkPath('table')), `.releases/table/${first.release}`)
+    assert.deepEqual(readdirSync(mock.local(`/opt/1panel/www/sites/${mock.site}/index/.releases`)), ['table'])
+    assert.deepEqual(readdirSync(mock.local(`/opt/1panel/www/sites/${mock.site}/.deploy`)), [])
+  })
+
+  it('does not keep asking when the panel refuses the move', async () => {
+    mock = await startMock1Panel({ faults: { moveBusyTimes: Infinity, busyMessage: 'ErrMovePathFailed' } })
+    await assert.rejects(deploy(options({ subpath: 'table', now: at(0), busyDelayMs: 5 })), /ErrMovePathFailed$/)
+    assert.equal(mock.state.busyAnswers, 1)
+  })
+
+  it('removes staging directories that a killed run left behind', async () => {
+    mock = await startMock1Panel()
+    const releases = mock.local(`/opt/1panel/www/sites/${mock.site}/index/.releases`)
+    const old = `.switch-table-x-${(Date.now() - 2 * 3_600_000).toString(36)}abcd`
+    const fresh = `.switch-gantt-x-${Date.now().toString(36)}abcd`
+    mkdirSync(join(releases, old), { recursive: true })
+    mkdirSync(join(releases, fresh))
+    await deploy(options({ subpath: 'table', now: at(0) }))
+    assert.deepEqual(readdirSync(releases).sort(), [fresh, 'table'])
+  })
+
+  it('treats a lost response to the move as done when the link was moved', async () => {
+    mock = await startMock1Panel({ faults: { dropMoveResponse: true, moveDelayMs: 1 } })
+    const result = await deploy(options({ subpath: 'table', now: at(0), busyDelayMs: 5 }))
+    assert.equal(readlinkSync(mock.subLinkPath('table')), `.releases/table/${result.release}`)
+    assert.equal(mock.state.moves.length, 1)
+  })
+
+  it('reports a move that failed on the server and leaves the live release alone', async () => {
+    mock = await startMock1Panel()
+    const first = await deploy(options({ subpath: 'table', now: at(0) }))
+    mock.state.faults.failMove = true
+    await assert.rejects(
+      deploy(options({ subpath: 'table', now: at(1), sha: 'bbbbbbb', moveTimeoutMs: 150 })),
+      /did not move .* within 0s; `mv` probably failed/,
+    )
+    assert.equal(readlinkSync(mock.subLinkPath('table')), `.releases/table/${first.release}`)
+    assert.deepEqual(readdirSync(mock.local(`/opt/1panel/www/sites/${mock.site}/index/.releases`)), ['table'])
+    assert.deepEqual(readdirSync(mock.local(`/opt/1panel/www/sites/${mock.site}/.deploy`)), [])
+  })
+
+  it('refuses a whole-site deploy or rollback on a website with sub-sites', async () => {
+    mock = await startMock1Panel()
+    await deploy(options({ subpath: 'table', now: at(0) }))
+    await assert.rejects(deploy(options({ now: at(1) })), /serves sub-sites .* Pass subpath/)
+    await assert.rejects(rollback(options()), /serves sub-sites/)
+    assert.equal(mock.state.website.siteDir, '/')
+    assert.equal(mock.state.reloads, 0)
+  })
+
+  it('does not roll back to a release that was never completed', async () => {
+    mock = await startMock1Panel()
+    const a = await deploy(options({ subpath: 'table', now: at(0) }))
+    const b = await deploy(options({ subpath: 'table', now: at(1), sha: 'bbbbbbb' }))
+    rmSync(join(mock.subReleasePath('table', a.release), MARKER))
+    await assert.rejects(rollback(options({ subpath: 'table' })), /is incomplete \(no ~deploy\.json\), not switching/)
+    assert.equal(readlinkSync(mock.subLinkPath('table')), `.releases/table/${b.release}`)
+  })
+
+  it('only strips the subpath from the path of the verify URL', () => {
+    const base = { baseUrl: 'u', apiKey: 'k', site: 's', subpath: 'docs' }
+    assert.equal(normalizeOptions({ ...base, verifyUrl: 'http://docs' }).verifyUrl, 'http://docs')
+    assert.equal(normalizeOptions({ ...base, verifyUrl: 'https://x.test/a/docs/' }).verifyUrl, 'https://x.test/a')
+    assert.equal(normalizeOptions({ ...base, verifyUrl: 'https://x.test/xdocs' }).verifyUrl, 'https://x.test/xdocs')
+    assert.throws(() => normalizeOptions({ ...base, verifyUrl: 'x.test/docs' }), /not a URL/)
+  })
+
+  it('accepts a verify URL that already ends with the subpath', async () => {
+    mock = await startMock1Panel()
+    await deploy(options({ subpath: 'table', now: at(0), verifyUrl: `${mock.siteUrl}/table/` }))
+    assert.ok(logs.some(line => line.includes(`verified: ${mock.siteUrl}/table/${MARKER}`)))
+  })
+
+  it('works under a run directory other than /', async () => {
+    mock = await startMock1Panel()
+    mkdirSync(mock.local(`/opt/1panel/www/sites/${mock.site}/index/public`))
+    mock.state.website.siteDir = '/public'
+    const result = await deploy(options({ subpath: 'table', now: at(0), verifyUrl: mock.siteUrl }))
+    const link = mock.local(`/opt/1panel/www/sites/${mock.site}/index/public/table`)
+    assert.equal(readlinkSync(link), `.releases/table/${result.release}`)
+    assert.equal(mock.state.website.siteDir, '/public')
+    assert.deepEqual((await list(options({ subpath: 'table' }))).releases, [result.release])
+  })
+
+  it('redeploys over a dangling link', async () => {
+    mock = await startMock1Panel()
+    const a = await deploy(options({ subpath: 'table', now: at(0) }))
+    rmSync(mock.subReleasePath('table', a.release), { recursive: true })
+    const b = await deploy(options({ subpath: 'table', now: at(1), sha: 'bbbbbbb' }))
+    assert.equal(b.previous, null)
+    assert.equal(readlinkSync(mock.subLinkPath('table')), `.releases/table/${b.release}`)
+  })
+
+  it('stops before switching when the panel does not keep the symlink', async () => {
+    mock = await startMock1Panel({ faults: { flattenSymlinks: true } })
+    await assert.rejects(deploy(options({ subpath: 'table', now: at(0) })), /extracted the symlink table as a directory/)
+    assert.ok(!existsSync(mock.subLinkPath('table')))
+    assert.deepEqual(mock.state.moves, [])
+    assert.deepEqual(readdirSync(mock.local(`/opt/1panel/www/sites/${mock.site}/index/.releases`)), ['table'])
   })
 })

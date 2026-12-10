@@ -13,17 +13,25 @@
 // - archives keep their owners; entries not owned by uid/gid 0 are recorded in
 //   state.ownershipErrors;
 // - /websites/dir/update rewrites the run directory ("nginx root") and counts
-//   reloads.
+//   reloads;
+// - /files/search reports isSymlink / linkPath; /files/content returns a file;
+// - /files/move (cut) checks that the destination directory and every source
+//   exist, following symlinks, then works in the background like `mv -f`:
+//   with `name`, the destination is <newPath>/<name>, or <newPath> itself when
+//   that already exists; moving into a directory renames onto
+//   <dir>/<basename>, which replaces a symlink there in one step. While a
+//   move runs its paths are locked (v2.3+): an overlapping move gets HTTP 500
+//   "Task is running";
 //
 // Panel paths are mapped under a temp directory. GET <url>/site/<path> serves
 // the live run directory, like the public website.
 
 import { Buffer } from 'node:buffer'
 import { createHash, createHmac } from 'node:crypto'
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { tmpdir } from 'node:os'
-import { dirname, join, normalize } from 'node:path'
+import { basename, dirname, join, normalize } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { gunzipSync } from 'node:zlib'
 
@@ -86,17 +94,20 @@ export function parseTar(buffer) {
 }
 
 function parsePax(data) {
+  // Record lengths count bytes, so slice the buffer, not a decoded string.
   const fields = {}
-  let rest = data.toString('utf8')
-  while (rest.length) {
-    const space = rest.indexOf(' ')
-    const length = Number.parseInt(rest.slice(0, space), 10)
+  let offset = 0
+  while (offset < data.length) {
+    const space = data.indexOf(0x20, offset)
+    if (space < 0)
+      break
+    const length = Number.parseInt(data.subarray(offset, space).toString('utf8'), 10)
     if (!length)
       break
-    const record = rest.slice(space + 1, length - 1)
+    const record = data.subarray(space + 1, offset + length - 1).toString('utf8')
     const eq = record.indexOf('=')
     fields[record.slice(0, eq)] = record.slice(eq + 1)
-    rest = rest.slice(length)
+    offset += length
   }
   return fields
 }
@@ -129,6 +140,8 @@ export async function startMock1Panel(config = {}) {
     website: { id: 7, primaryDomain: site, alias, type, sitePath, siteDir: '/' },
     requests: [],
     reloads: 0,
+    moves: [],
+    busyAnswers: 0,
     ownershipErrors: [],
     taskErrors: [],
     chunkResponses: [],
@@ -140,6 +153,7 @@ export async function startMock1Panel(config = {}) {
   writeFileSync(local(`${sitePath}/index/index.html`), '<h1>default</h1>\n')
 
   const chunks = new Map()
+  const moveLocks = new Set()
 
   function ok(res, data = null) {
     res.writeHead(200, { 'Content-Type': 'application/json' })
@@ -166,7 +180,9 @@ export async function startMock1Panel(config = {}) {
   }
 
   async function decompress(archive, dst) {
-    const work = mkdtempSync(join(root, 'decompress-'))
+    // Like the panel since v2.2: a temp dir next to the target, removed when the copy is done.
+    mkdirSync(dirname(local(dst)), { recursive: true })
+    const work = mkdtempSync(join(dirname(local(dst)), '.decompress-'))
     try {
       const entries = parseTar(gunzipSync(readFileSync(local(archive))))
       for (const entry of entries) {
@@ -195,7 +211,10 @@ export async function startMock1Panel(config = {}) {
       // Go's os.ReadDir returns entries sorted by name.
       for (const name of readdirSync(work).sort()) {
         await sleep(copyDelayMs)
-        cpSync(join(work, name), join(local(dst), name), { recursive: true, verbatimSymlinks: true })
+        // faults.flattenSymlinks: a panel that copies what a link points to instead of the link.
+        cpSync(join(work, name), join(local(dst), name), state.faults.flattenSymlinks
+          ? { recursive: true, dereference: true }
+          : { recursive: true, verbatimSymlinks: true })
       }
     }
     finally {
@@ -238,7 +257,18 @@ export async function startMock1Panel(config = {}) {
       if (!existsSync(local(dir)))
         return fail(res, 'file not exist')
       const items = readdirSync(local(dir), { withFileTypes: true })
-        .map(d => ({ name: d.name, path: `${dir}/${d.name}`, isDir: d.isDirectory() }))
+        .map((d) => {
+          const isSymlink = d.isSymbolicLink()
+          const full = join(local(dir), d.name)
+          return {
+            name: d.name,
+            path: `${dir}/${d.name}`,
+            // Like the panel, a link to a directory is listed as a directory.
+            isDir: existsSync(full) && statSync(full).isDirectory(),
+            isSymlink,
+            linkPath: isSymlink ? readlinkSync(full) : '',
+          }
+        })
       return ok(res, { path: dir, name: dir.split('/').pop(), isDir: true, items, itemTotal: items.length })
     }
     if (req.method === 'POST' && path === '/files/del') {
@@ -246,6 +276,70 @@ export async function startMock1Panel(config = {}) {
       if (!existsSync(local(target)))
         return fail(res, 'file not exist')
       rmSync(local(target), { recursive: true, force: true })
+      return ok(res)
+    }
+    if (req.method === 'POST' && path === '/files/content') {
+      const { path: target } = json()
+      if (!existsSync(local(target)) || statSync(local(target)).isDirectory())
+        return fail(res, 'file not exist')
+      return ok(res, { path: target, name: basename(target), content: readFileSync(local(target), 'utf8') })
+    }
+    if (req.method === 'POST' && path === '/files/move') {
+      const { type: kind, oldPaths = [], newPath, name = '', cover = false } = json()
+      if (kind !== 'cut')
+        return fail(res, `mock only moves (cut), got ${kind}`)
+      // validateFileMove: existence is checked with Stat, which follows links.
+      if (!existsSync(local(newPath)))
+        return fail(res, 'ErrPathNotFound')
+      for (const src of oldPaths) {
+        if (!existsSync(local(src)))
+          return fail(res, 'ErrPathNotFound')
+      }
+      // Since v2.3 a move locks its paths until the task is done; a second
+      // move that touches one of them (or a parent / child) is turned away.
+      const paths = [newPath, ...oldPaths]
+      const overlap = (a, b) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`)
+      // Like the real panel: HTTP 200 with code 500, in the panel's language.
+      if (state.faults.moveBusyTimes > 0 || [...moveLocks].some(held => held.some(h => paths.some(q => overlap(h, q))))) {
+        if (state.faults.moveBusyTimes > 0)
+          state.faults.moveBusyTimes--
+        state.busyAnswers++
+        return fail(res, state.faults.busyMessage ?? 'Internal server error: Task is running')
+      }
+      moveLocks.add(paths)
+      const task = (async () => {
+        await sleep(state.faults.moveDelayMs ?? copyDelayMs)
+        if (state.faults.failMove)
+          throw new Error('mv: injected failure')
+        for (const src of oldPaths) {
+          let dst = local(newPath)
+          if (name) {
+            const named = join(dst, name)
+            if (!existsSync(named))
+              dst = named
+            else if (!cover)
+              throw new Error('ErrFileIsExist')
+          }
+          // mv: an existing directory (links followed) as destination means "into it".
+          if (existsSync(dst) && statSync(dst).isDirectory())
+            dst = join(dst, basename(src))
+          const target = lstatSync(dst, { throwIfNoEntry: false })
+          if (target?.isDirectory() && !lstatSync(local(src)).isDirectory())
+            throw new Error(`mv: cannot overwrite directory '${dst}' with non-directory`)
+          renameSync(local(src), dst)
+          state.moves.push(`${src} -> ${dst.slice(join(root, 'fs').length)}`)
+        }
+      })()
+        .catch(error => state.taskErrors.push(error.message))
+        .finally(() => {
+          moveLocks.delete(paths)
+          state.pendingTasks.delete(task)
+        })
+      state.pendingTasks.add(task)
+      if (state.faults.dropMoveResponse) {
+        state.faults.dropMoveResponse = false
+        return req.socket.destroy()
+      }
       return ok(res)
     }
     if (req.method === 'POST' && path === '/files/decompress') {
@@ -352,6 +446,9 @@ export async function startMock1Panel(config = {}) {
     local,
     /** Path of the release directory on the "server". */
     releasePath: release => local(`${sitePath}/index/releases/${release}`),
+    /** Path of a sub-site's release directory, and of the symlink that serves it. */
+    subReleasePath: (subpath, release) => local(`${sitePath}/index/.releases/${subpath}/${release}`),
+    subLinkPath: subpath => local(`${sitePath}/index/${subpath}`),
     async close() {
       await Promise.allSettled([...state.pendingTasks])
       server.closeAllConnections?.()

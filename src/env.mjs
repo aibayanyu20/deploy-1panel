@@ -15,6 +15,7 @@ export function optionsFromEnv(env) {
     apiKey: read(env, 'ONEPANEL_API_KEY'),
     keyId: read(env, 'ONEPANEL_KEY_ID'),
     site: read(env, 'ONEPANEL_SITE'),
+    subpath: read(env, 'ONEPANEL_SUBPATH'),
     signature: read(env, 'ONEPANEL_SIGNATURE'),
     verifyUrl: read(env, 'ONEPANEL_VERIFY_URL'),
     // Under workflow_run, GITHUB_SHA is the branch head, not the tested commit.

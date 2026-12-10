@@ -80,6 +80,36 @@ describe('cli', () => {
     assert.match(text, new RegExp(`rolled back from \`${r2}\` to \`${r1}\``))
   })
 
+  it('deploys a sub-site with --subpath or ONEPANEL_SUBPATH', async () => {
+    mock = await startMock1Panel()
+    const env = baseEnv({ ONEPANEL_BASE_URL: mock.url, ONEPANEL_API_KEY: mock.apiKey, ONEPANEL_SITE: mock.site })
+    const out = await run('node', [CLI, 'deploy', '--dir', 'dist', '--subpath', 'table', '--sha', '1111111', '--json'], { cwd: work, env })
+    const { release } = JSON.parse(out.stdout)
+    assert.equal(mock.state.website.siteDir, '/')
+    assert.equal(readFileSync(join(mock.subLinkPath('table'), 'index.html'), 'utf8'), '<h1>entry</h1>\n')
+
+    const listed = await run('node', [CLI, 'list'], { cwd: work, env: { ...env, ONEPANEL_SUBPATH: 'table' } })
+    assert.match(listed.stdout, /^run directory: \/, sub-site \/table\/$/m)
+    assert.match(listed.stdout, new RegExp(`^\\* ${release}$`, 'm'))
+
+    // The action reads the same setting from its input: deploy again, list, roll back.
+    const outputs = join(work, 'subpath-outputs')
+    const action = async (inputs) => {
+      writeFileSync(outputs, '')
+      const res = await run('node', [ACTION], { cwd: work, env: { ...env, INPUT_SUBPATH: 'table', GITHUB_OUTPUT: outputs, ...inputs } })
+      return { ...parseOutputs(outputs), stdout: res.stdout }
+    }
+    await new Promise(r => setTimeout(r, 1100))
+    const second = await action({ INPUT_DIR: 'dist', INPUT_SHA: '2222222' })
+    assert.equal(second['previous-release'], release)
+    const listedByAction = await action({ INPUT_COMMAND: 'list' })
+    assert.equal(listedByAction.release, second.release)
+    assert.match(listedByAction.stdout, /sub-site \/table\//)
+    const back = await action({ INPUT_COMMAND: 'rollback' })
+    assert.equal(back.release, release)
+    assert.equal(mock.state.website.siteDir, '/')
+  })
+
   it('prints usage and fails on an unknown command', async () => {
     await assert.rejects(run('node', [CLI, 'publish'], { env: baseEnv() }), (error) => {
       assert.equal(error.code, 1)
