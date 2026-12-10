@@ -81,6 +81,10 @@ Two things to set up once in 1Panel, in the website's nginx config:
 # (keep /.well-known/ reachable if the certificate is renewed over HTTP)
 location ~ /\.(?!well-known/) { return 404; }
 
+# /docs -> /docs/ with a relative Location, so a reverse proxy in front (other host, port or https)
+# does not leak the panel's own scheme and port
+absolute_redirect off;
+
 # each sub-site is a single-page app: fall back to its own index.html
 location ~ ^/(?<sub>[\w-]+)/ { try_files $uri $uri/ /$sub/index.html =404; }
 ```
